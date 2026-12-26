@@ -1,4 +1,4 @@
-Install python and then run the file. (Version 2.0
+Install python and then run the file. (Version 2.0)
 
 Loads components from a project folder like this:
 (These components are from ultra librarian)
