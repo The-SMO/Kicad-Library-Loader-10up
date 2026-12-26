@@ -1,13 +1,26 @@
+# SPDX-FileCopyrightText: 2026 The-SMO
+# SPDX-License-Identifier: MIT
+
+#version 2.0
+
 """Import extracted component libraries into a KiCad 10 project.
 
 Run with Python 3.9+ and Tkinter. Select a directory containing extracted
 component folders, then select a KiCad project file or enter its directory.
-The loader searches nested folders and installs project-specific libraries;
-the human-readable metadata index is kept beside this program.
+On Windows the interface uses the primary display's DPI to avoid blurry
+Windows bitmap scaling there; displays with different scaling may still blur.
+The loader searches recursively for Library/Component/KiCADv6 folders with
+symbol files and a footprints.pretty directory containing footprint files.
+Components sharing a Library folder get separate, uniquely named libraries;
+each component must contain exactly one symbol. Value-like library folder names
+such as 10uF and 22.1kOhm become the imported symbol's default Value.
+The human-readable metadata index is kept beside this program.
 
 Footprints in the same component folder are presented as candidates, not
-proof of compatibility. 3D models are not imported. Legacy symbol libraries
-can be converted using kicad-cli on PATH or a registered Windows installation.
+proof of compatibility. STEP and WRL models in the component folder are
+copied into the project and linked by filename. A single model is attached
+to footprints without model links; verify the model and its alignment.
+Legacy symbol libraries are not imported.
 Select a symbol and footprint to set its library default. Updating already
 placed symbols is a separate, confirmed operation on one schematic sheet.
 For new imports with exactly three footprints, the second listed candidate is
@@ -195,7 +208,7 @@ def direct_value(expression, keyword):
     return head_atoms(expression[start:end], keyword, 1)[0][0]
 
 
-def footprint_property(symbol):
+def symbol_property(symbol, name):
     spans, _ = sexpr_children(symbol, 'property')
     found = None
     for start, end in spans:
@@ -203,12 +216,34 @@ def footprint_property(symbol):
         first = head_atoms(prop, 'property', 1)[0]
         offset = 1 if first[0] == 'private' and not first[3] else 0
         atoms = head_atoms(prop, 'property', offset + 2)
-        if atoms[offset][0] == 'Footprint':
+        if atoms[offset][0] == name:
             if found is not None:
-                raise ValueError('Symbol has multiple Footprint properties')
+                raise ValueError(f'Symbol has multiple {name} properties')
             value = atoms[offset + 1]
             found = (value[0], start + value[1], start + value[2])
     return found
+
+
+def footprint_property(symbol):
+    return symbol_property(symbol, 'Footprint')
+
+
+def set_symbol_value(symbol, value):
+    prop = symbol_property(symbol, 'Value')
+    if prop is not None:
+        return symbol[:prop[1]] + quoted(value) + symbol[prop[2]:]
+    units, end = sexpr_children(symbol, 'symbol')
+    position = units[0][0] if units else end
+    field = f'(property "Value" {quoted(value)} (at 0 0 0) (effects (font (size 1.27 1.27))))\n    '
+    return symbol[:position] + field + symbol[position:]
+
+
+def component_value(name):
+    return name if re.fullmatch(
+        r'(?:(?:\d+(?:\.\d+)?|\.\d+)\s*(?:[pPnNuUmMkKgGµμ])?'
+        r'(?:[FfHhVvAaWw]|(?i:ohms?|hz)|Ω)|'
+        r'\d+(?:[RrKkMmGgPpNnUuµμ]\d*|[.,]\d+[pPnNuUmMkKgGµμ]))', name
+    ) else None
 
 
 def set_footprint(symbol, reference, version):
@@ -263,6 +298,12 @@ def load_metadata():
             for footprint in component['footprints']:
                 if not isinstance(footprint, dict) or not isinstance(footprint.get('reference'), str):
                     raise ValueError(f'Invalid footprint entry in metadata file: {METADATA_PATH}')
+            models = component.get('models', [])
+            if (not isinstance(models, list)
+                    or any(not isinstance(model, dict)
+                           or not isinstance(model.get('name'), str)
+                           or not isinstance(model.get('source_file'), str) for model in models)):
+                raise ValueError(f'Invalid 3D model entry in metadata file: {METADATA_PATH}')
             for symbol in component['symbols']:
                 if (not isinstance(symbol, dict) or not isinstance(symbol.get('reference'), str)
                         or not isinstance(symbol.get('footprints'), list)
@@ -350,7 +391,7 @@ def save_recent_folders(source, project):
     return invalid
 
 
-def commit_import(target, footprint_dir, files, updates):
+def commit_import(target, footprint_dir, files, updates, model_dir=None):
     created_dirs = []
     created_files = []
     changed = []
@@ -361,6 +402,9 @@ def commit_import(target, footprint_dir, files, updates):
         if footprint_dir is not None:
             footprint_dir.mkdir()
             created_dirs.append(footprint_dir)
+        if model_dir is not None:
+            model_dir.mkdir()
+            created_dirs.append(model_dir)
         for path, data in files:
             with path.open('xb') as stream:
                 created_files.append((path, data))
@@ -463,115 +507,46 @@ def discover_components(parent, log):
     def scan_error(exc):
         raise OSError(f'Cannot scan source folder {exc.filename}: {exc.strerror}') from exc
 
-    files = []
+    groups = []
     for directory, subdirs, names in os.walk(parent, onerror=scan_error):
         subdirs[:] = [name for name in subdirs
                       if name != '__MACOSX' and not name.startswith('._')]
-        for name in names:
-            path = Path(directory) / name
-            if name.startswith('._') or path.suffix.lower() not in ('.kicad_sym', '.kicad_mod', '.lib'):
+        kicad = Path(directory)
+        if kicad.name != 'KiCADv6':
+            continue
+        component = kicad.parent
+        symbols = sorted((kicad / name for name in names
+                          if not name.startswith('._') and Path(name).suffix.lower() == '.kicad_sym'),
+                         key=lambda path: path.name.casefold())
+        footprint_folder = kicad / 'footprints.pretty'
+        try:
+            footprints = sorted((path for path in footprint_folder.iterdir()
+                                 if path.is_file() and not path.name.startswith('._')
+                                 and path.suffix.lower() == '.kicad_mod'),
+                                key=lambda path: path.name.casefold()) if footprint_folder.is_dir() else []
+            if len(symbols) != 1 or not footprints:
+                log(f'SKIP {component}: expected one .kicad_sym file and at least one '
+                    'footprints.pretty/.kicad_mod file.')
                 continue
-            try:
-                if path.suffix.lower() != '.lib' or is_legacy_symbol(path, parent):
-                    files.append(path)
-            except OSError as exc:
-                log(f'SKIP {path.relative_to(parent)}: could not read source file: {exc}')
-    files.sort(key=lambda path: str(path.relative_to(parent)).casefold())
-    if not files:
-        raise ValueError('No extracted KiCad symbols or footprints found in the source folder')
-
-    groups = []
-
-    def is_symbol(path):
-        return path.suffix.lower() in ('.kicad_sym', '.lib')
-
-    def is_footprint_folder(name):
-        name = name.casefold()
-        return name.endswith('.pretty') or name in ('footprint', 'footprints')
-
-    def is_kicad_folder(name):
-        return bool(re.fullmatch(r'kicad(?:[ _-]*v?\d+(?:[._-]\d+)*)?', name, re.I))
-
-    def related_footprint(symbol_dir, path):
-        if symbol_dir == path.parent or symbol_dir in path.parents:
-            return True
-        common = Path(os.path.commonpath((str(symbol_dir), str(path.parent))))
-        symbol_branch = symbol_dir.relative_to(common).parts[0]
-        footprint_branch = path.relative_to(common).parts
-        symbol_container = symbol_branch.casefold() in ('symbol', 'symbols') or is_kicad_folder(symbol_branch)
-        return symbol_container and (len(footprint_branch) == 1
-                                     or is_footprint_folder(footprint_branch[0]))
-
-    def separate(folder, paths):
-        label = folder.relative_to(parent) if folder != parent else folder.name
-        log(f'  {label}: footprint-only folder kept separate; its symbol association is unknown.')
-        groups.append((folder, paths))
-
-    def visit(folder, paths):
-        symbol_dirs = {path.parent for path in paths if is_symbol(path)}
-        if not symbol_dirs:
-            groups.append((folder, paths))
-            return
-        if len(symbol_dirs) == 1:
-            symbol_dir = next(iter(symbol_dirs))
-            related = [path for path in paths
-                       if is_symbol(path) or related_footprint(symbol_dir, path)]
-            groups.append((folder, related))
-            related_set = set(related)
-            unrelated = {}
-            for path in paths:
-                if path in related_set:
-                    continue
-                common = Path(os.path.commonpath((str(symbol_dir), str(path.parent))))
-                parts = path.relative_to(common).parts
-                branch = common / parts[0] if len(parts) > 1 else common
-                unrelated.setdefault(branch, []).append(path)
-            for branch in sorted(unrelated, key=lambda item: str(item).casefold()):
-                separate(branch, unrelated[branch])
-            return
-
-        direct = []
-        children = {}
-        for path in paths:
-            parts = path.relative_to(folder).parts
-            if len(parts) == 1:
-                direct.append(path)
-            else:
-                children.setdefault(folder / parts[0], []).append(path)
-        symbol_children = [child for child, child_files in children.items()
-                           if any(is_symbol(path) for path in child_files)]
-        if (not any(is_symbol(path) for path in direct) and len(symbol_children) > 1
-                and all(is_kicad_folder(child.name)
-                        and len({path.parent for path in children[child] if is_symbol(path)}) == 1
-                        for child in symbol_children)):
-            package = direct[:]
-            for child in list(children):
-                if child in symbol_children or is_footprint_folder(child.name):
-                    package.extend(children.pop(child))
-            groups.append((folder, package))
-        elif direct:
-            if any(is_symbol(path) for path in direct):
-                for child in list(children):
-                    if (not any(is_symbol(path) for path in children[child])
-                            and is_footprint_folder(child.name)):
-                        direct.extend(children.pop(child))
-            groups.append((folder, direct))
-        for child in sorted(children, key=lambda item: item.name.casefold()):
-            if not any(is_symbol(path) for path in children[child]):
-                separate(child, children[child])
-            else:
-                visit(child, children[child])
-
-    if any(path.parent == parent for path in files):
-        visit(parent, files)
-    else:
-        children = {}
-        for path in files:
-            child = parent / path.relative_to(parent).parts[0]
-            children.setdefault(child, []).append(path)
-        for child in sorted(children, key=lambda item: item.name.casefold()):
-            visit(child, children[child])
-    return groups
+            text = symbols[0].read_text(encoding='utf-8-sig')
+            if root_keyword(text) != 'kicad_symbol_lib':
+                raise ValueError('not a KiCad symbol library')
+            spans, _ = sexpr_children(text, 'symbol')
+            if len(spans) != 1:
+                log(f'SKIP {component}: expected exactly one symbol, found {len(spans)}.')
+                continue
+            models = sorted((path for path in component.iterdir()
+                             if path.is_file() and not path.name.startswith('._')
+                             and path.suffix.lower() in ('.step', '.stp', '.wrl')),
+                            key=lambda path: path.name.casefold())
+        except (OSError, UnicodeError, ValueError) as exc:
+            log(f'SKIP {component}: {exc}')
+            continue
+        groups.append((component, symbols + footprints + models))
+    if not groups:
+        raise ValueError('No components found with Library/Component/KiCADv6 containing '
+                         'one symbol and footprints.pretty with footprint files')
+    return sorted(groups, key=lambda group: str(group[0]).casefold())
 
 
 def read_symbol_libraries(folder, modern, legacy, log):
@@ -599,7 +574,56 @@ def read_symbol_libraries(folder, modern, legacy, log):
     return libraries
 
 
-def prepare_footprints(folder, paths, nickname, log):
+def prepare_models(folder, paths):
+    models = []
+    used = {}
+    for path in paths:
+        extension = path.suffix.lower()
+        stem = unique_name(safe_name(path.stem), used.setdefault(extension, set()))
+        name = stem + extension
+        models.append({
+            'name': name,
+            'source_file': str(path.relative_to(folder)),
+            'source_name': path.name,
+            'content': path.read_bytes(),
+        })
+    return models
+
+
+def link_models(text, models, nickname, label, log):
+    if not models:
+        return text
+    by_name = {}
+    for model in models:
+        by_name.setdefault(model['source_name'].casefold(), []).append(model)
+    spans, end = sexpr_children(text, 'model')
+    if not spans:
+        if len(models) != 1:
+            log(f'  {label}: multiple 3D models and no model link; select one in KiCad.')
+            return text
+        reference = f'${{KIPRJMOD}}/ImportedComponents/{nickname}.3dshapes/{models[0]["name"]}'
+        field = (f'  (model {quoted(reference)}\n'
+                 '    (offset (xyz 0 0 0))\n'
+                 '    (scale (xyz 1 1 1))\n'
+                 '    (rotate (xyz 0 0 0))\n'
+                 '  )\n')
+        log(f'  {label}: attached the only 3D model; verify its alignment.')
+        return text[:end] + field + text[end:]
+    for start, stop in reversed(spans):
+        block = text[start:stop]
+        reference, atom_start, atom_end, _ = head_atoms(block, 'model', 1)[0]
+        filename = re.split(r'[/\\]', reference)[-1]
+        matches = by_name.get(filename.casefold(), [])
+        if len(matches) != 1:
+            log(f'  {label}: 3D model link {reference!r} did not match one local file; left unchanged.')
+            continue
+        new_reference = f'${{KIPRJMOD}}/ImportedComponents/{nickname}.3dshapes/{matches[0]["name"]}'
+        block = block[:atom_start] + quoted(new_reference) + block[atom_end:]
+        text = text[:start] + block + text[stop:]
+    return text
+
+
+def prepare_footprints(folder, paths, nickname, log, models=()):
     footprints = []
     used = set()
     for path in paths:
@@ -616,6 +640,7 @@ def prepare_footprints(folder, paths, nickname, log):
         if name != original:
             log(f'  {folder.name}: footprint {original!r} will be saved as {name!r}.')
         text = text[:start] + quoted(name) + text[end:]
+        text = link_models(text, models, nickname, str(path.relative_to(folder)), log)
         parent = path.parent.name
         source_library = parent[:-7] if parent.lower().endswith('.pretty') else ''
         footprints.append({
@@ -630,7 +655,22 @@ def prepare_footprints(folder, paths, nickname, log):
     return footprints
 
 
+def rename_symbol(block, name):
+    old, start, end, _ = head_atoms(block, 'symbol', 1)[0]
+    units, _ = sexpr_children(block, 'symbol')
+    for unit_start, unit_end in reversed(units):
+        unit = block[unit_start:unit_end]
+        unit_name, atom_start, atom_end, _ = head_atoms(unit, 'symbol', 1)[0]
+        if not unit_name.startswith(old + '_'):
+            raise ValueError(f'Symbol unit {unit_name!r} does not match symbol {old!r}')
+        unit = unit[:atom_start] + quoted(name + unit_name[len(old):]) + unit[atom_end:]
+        block = block[:unit_start] + unit + block[unit_end:]
+    return block[:start] + quoted(name) + block[end:]
+
+
 def prepare_symbols(folder, libraries, nickname, footprints, log):
+    if len(libraries) != 1:
+        raise ValueError('Expected exactly one symbol library per component')
     prepared = []
     used_nicknames = set()
     total_symbols = 0
@@ -638,8 +678,9 @@ def prepare_symbols(folder, libraries, nickname, footprints, log):
         if root_keyword(source) != 'kicad_symbol_lib':
             raise ValueError(f'Not a modern KiCad symbol library: {path.relative_to(folder)}')
         spans, _ = sexpr_children(source, 'symbol')
-        if not spans:
-            raise ValueError(f'No symbols found in {path.relative_to(folder)}')
+        if len(spans) != 1:
+            raise ValueError(f'Expected exactly one symbol in {path.relative_to(folder)}; '
+                             f'found {len(spans)}')
         version_text = direct_value(source, 'version')
         try:
             version = int(version_text)
@@ -651,12 +692,16 @@ def prepare_symbols(folder, libraries, nickname, footprints, log):
         names = set()
         for start, end in spans:
             block = source[start:end]
-            symbol_name = head_atoms(block, 'symbol', 1)[0][0]
+            symbol_name = folder.name
             if not symbol_name or ':' in symbol_name or any(ord(char) < 32 for char in symbol_name):
                 raise ValueError(f'Invalid KiCad symbol name in {path.relative_to(folder)}: {symbol_name!r}')
             if symbol_name in names:
                 raise ValueError(f'Duplicate symbol {symbol_name!r} in {path.relative_to(folder)}')
             names.add(symbol_name)
+            block = rename_symbol(block, symbol_name)
+            value = component_value(folder.parent.name)
+            if value is not None:
+                block = set_symbol_value(block, value)
             prop = footprint_property(block)
             records.append({
                 'name': symbol_name,
@@ -747,21 +792,27 @@ def possible_legacy_overlap(component, source_files):
 
 def import_part(folder, project, log, paths=None):
     if paths is None:
-        paths = (path for path in folder.rglob('*') if path.is_file()
-                 and '__MACOSX' not in path.parts and not path.name.startswith('._'))
+        groups = discover_components(folder, log)
+        if len(groups) != 1 or groups[0][0] != folder:
+            raise ValueError('Expected one component folder containing KiCADv6')
+        paths = groups[0][1]
     paths = sorted(paths, key=lambda path: str(path.relative_to(folder)).casefold())
     modern = [path for path in paths if path.suffix.lower() == '.kicad_sym']
-    legacy = [path for path in paths if is_legacy_symbol(path, folder)]
     fp_paths = [path for path in paths if path.suffix.lower() == '.kicad_mod']
-    if not modern and not legacy and not fp_paths:
-        raise ValueError('No KiCad symbol libraries or footprint files found')
+    model_paths = [path for path in paths if path.suffix.lower() in ('.step', '.stp', '.wrl')]
+    kicad = folder / 'KiCADv6'
+    if (len(modern) != 1 or not fp_paths or len(paths) != len(modern) + len(fp_paths) + len(model_paths)
+            or modern[0].parent != kicad
+            or any(path.parent != kicad / 'footprints.pretty' for path in fp_paths)
+            or any(path.parent != folder for path in model_paths)):
+        raise ValueError('Expected one KiCADv6 symbol library and footprints in footprints.pretty')
 
     metadata, metadata_before = load_metadata()
     key = project_key(project)
     project_metadata = metadata['projects'].setdefault(
         key, {'path': str(project.resolve()), 'components': []}
     )
-    source_files = [str(path.resolve()) for path in modern + legacy + fp_paths]
+    source_files = [str(path.resolve()) for path in modern + fp_paths + model_paths]
     source_keys = {project_key(Path(path)) for path in source_files}
     components = project_metadata['components']
     for component in components:
@@ -775,7 +826,7 @@ def import_part(folder, project, log, paths=None):
         if not previous and possible_legacy_overlap(component, source_files):
             raise ValueError(f'Possible match in older metadata for {component["name"]}; '
                              'existing library left untouched')
-    base = safe_name(folder.name)
+    base = safe_name(folder.parent.name)
     used = {item['name'].casefold() for item in components}
     if base.casefold() in used:
         previous = next(item for item in components if item['name'].casefold() == base.casefold())
@@ -788,10 +839,14 @@ def import_part(folder, project, log, paths=None):
 
     target = project / 'ImportedComponents'
     fp_dir = target / f'{name}.pretty' if fp_paths else None
+    model_dir = target / f'{name}.3dshapes' if model_paths else None
     if fp_dir is not None and fp_dir.exists():
         raise ValueError(f'Footprint library already exists: {fp_dir}')
-    libraries = read_symbol_libraries(folder, modern, legacy, log)
-    footprints = prepare_footprints(folder, fp_paths, name, log)
+    if model_dir is not None and model_dir.exists():
+        raise ValueError(f'3D model directory already exists: {model_dir}')
+    libraries = read_symbol_libraries(folder, modern, [], log)
+    models = prepare_models(folder, model_paths)
+    footprints = prepare_footprints(folder, fp_paths, name, log, models)
     symbol_files, symbols = prepare_symbols(folder, libraries, name, footprints, log)
     if len(symbols) > 1 and len(footprints) > 1:
         log(f'  {name}: multiple symbols share this folder; footprint candidates may not '
@@ -803,6 +858,8 @@ def import_part(folder, project, log, paths=None):
     files = []
     if fp_dir is not None:
         files.extend((fp_dir / f'{fp["name"]}.kicad_mod', fp['content']) for fp in footprints)
+    if model_dir is not None:
+        files.extend((model_dir / model['name'], model['content']) for model in models)
     files.extend((target / f'{lib_name}.kicad_sym', text) for lib_name, text in symbol_files)
     updates = []
     if symbol_files:
@@ -831,11 +888,13 @@ def import_part(folder, project, log, paths=None):
             {key: fp[key] for key in ('name', 'reference', 'original_name', 'source_file')}
             for fp in footprints
         ],
+        'models': [{key: model[key] for key in ('name', 'source_file')} for model in models],
     })
     metadata_after = (json.dumps(metadata, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
     updates.append((METADATA_PATH, metadata_before, metadata_after))
-    commit_import(target, fp_dir, files, updates)
-    log(f'OK  {name}: imported {len(symbols)} symbol(s) and {len(footprints)} footprint(s).')
+    commit_import(target, fp_dir, files, updates, model_dir)
+    log(f'OK  {name}: imported {len(symbols)} symbol(s), {len(footprints)} footprint(s), '
+        f'and {len(models)} 3D model(s).')
 
 
 def process_all(parent, project, log):
@@ -853,7 +912,8 @@ def process_all(parent, project, log):
             import_part(folder, project, log, paths)
             count += 1
         except Exception as exc:
-            label = str(folder.relative_to(parent)) if folder != parent else folder.name
+            label = (str(folder.relative_to(parent)) if parent in folder.parents
+                     else str(folder))
             log(f'SKIP {label}: {exc}')
     log(f'\nFinished: {count} of {len(groups)} component group(s) imported. '
         'Verify footprint compatibility and pin/pad numbering in KiCad.')
@@ -1128,6 +1188,12 @@ def remove_component(project, component_name, displayed_component=None):
         if nickname != component_name or safe_name(footprint) != footprint:
             raise ValueError(f'Unexpected footprint in metadata: {item["reference"]}')
         footprints.add(footprint)
+    models = component.get('models', [])
+    model_names = [model['name'] for model in models]
+    if (any(safe_name(name) != name or Path(name).suffix.lower() not in ('.step', '.stp', '.wrl')
+            for name in model_names)
+            or len({name.casefold() for name in model_names}) != len(model_names)):
+        raise ValueError('Invalid 3D model names in metadata')
     if not symbols and not footprints:
         raise ValueError('The component has no recorded symbol or footprint files')
     symbol_keys = {name.casefold() for name in symbols}
@@ -1139,6 +1205,8 @@ def remove_component(project, component_name, displayed_component=None):
         if footprints and any(reference_parts(item['reference'])[0].casefold() == component_name.casefold()
                               for item in other['footprints']):
             raise ValueError('A footprint library is shared with another component; removal cancelled')
+        if models and other['name'].casefold() == component_name.casefold():
+            raise ValueError('A 3D model directory is shared with another component; removal cancelled')
 
     def is_link(path):
         return path.is_symlink() or getattr(path, 'is_junction', lambda: False)()
@@ -1171,6 +1239,18 @@ def remove_component(project, component_name, displayed_component=None):
         for path in sorted(expected):
             if is_link(path) or not path.is_file() or path.resolve().parent != fp_dir.resolve():
                 raise ValueError(f'Footprint is missing or is a link: {path}')
+            files.append((path, path.read_bytes()))
+    model_dir = target / f'{component_name}.3dshapes' if models else None
+    if model_dir is not None:
+        if (is_link(model_dir) or not model_dir.is_dir()
+                or model_dir.resolve().parent != target.resolve()):
+            raise ValueError(f'3D model directory is missing or is a link: {model_dir}')
+        expected = {model_dir / name for name in model_names}
+        if set(model_dir.iterdir()) != expected:
+            raise ValueError(f'3D model directory contains missing or unexpected files: {model_dir}')
+        for path in sorted(expected):
+            if is_link(path) or not path.is_file() or path.resolve().parent != model_dir.resolve():
+                raise ValueError(f'3D model is missing or is a link: {path}')
             files.append((path, path.read_bytes()))
 
     updates = []
@@ -1235,7 +1315,7 @@ def remove_component(project, component_name, displayed_component=None):
             backup.unlink()
         except OSError as exc:
             warnings.append(f'Could not remove temporary file {backup}: {exc}')
-    for directory in (fp_dir, staging):
+    for directory in (fp_dir, model_dir, staging):
         if directory is not None:
             try:
                 directory.rmdir()
@@ -1244,8 +1324,26 @@ def remove_component(project, component_name, displayed_component=None):
     return warnings
 
 
+def enable_primary_display_dpi():
+    if sys.platform != 'win32':
+        return None
+    import ctypes
+
+    try:
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        if user32.SetProcessDPIAware() or user32.IsProcessDPIAware():
+            return None
+        error = ctypes.get_last_error()
+        return f'Windows did not enable DPI awareness (error {error}).'
+    except (OSError, AttributeError) as exc:
+        return f'Windows DPI awareness could not be configured: {exc}'
+
+
 def main():
+    dpi_warning = enable_primary_display_dpi()
     root = tk.Tk()
+    if dpi_warning:
+        messagebox.showwarning('Display scaling', dpi_warning, parent=root)
     root.title('KiCad 10 batch component importer')
     root.geometry('1050x720')
     root.minsize(760, 560)
@@ -1257,7 +1355,7 @@ def main():
     frame = ttk.Frame(root, padding=12)
     frame.pack(fill='both', expand=True)
 
-    ttk.Label(frame, text='Extracted components or containing folder (searched recursively):').pack(anchor='w')
+    ttk.Label(frame, text='Source folder (Library/Component/KiCADv6, searched recursively):').pack(anchor='w')
     source_row = ttk.Frame(frame)
     source_row.pack(fill='x', pady=(0, 8))
     source_entry = ttk.Entry(source_row, textvariable=source)
@@ -1645,7 +1743,7 @@ def main():
     ttk.Label(frame, textvariable=status, wraplength=1000).pack(anchor='w', pady=(3, 0))
     footer = ttk.Frame(frame)
     footer.pack(fill='x', pady=(5, 0))
-    ttk.Label(footer, text='Double-click a name to copy it. 3D models are not imported.').pack(side='left')
+    ttk.Label(footer, text='Double-click a name to copy it. 3D models are imported if available.').pack(side='left')
     import_button = ttk.Button(footer, text='Import all component folders', command=run)
     import_button.pack(side='right')
     try:
