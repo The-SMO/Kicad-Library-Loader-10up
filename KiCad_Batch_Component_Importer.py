@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 The-SMO
 # SPDX-License-Identifier: MIT
 
-#version 2.0
+#version 2.1
 
 """Import extracted component libraries into a KiCad 10 project.
 
@@ -13,7 +13,8 @@ The loader searches recursively for Library/Component/KiCADv6 folders with
 symbol files and a footprints.pretty directory containing footprint files.
 Components sharing a Library folder get separate, uniquely named libraries;
 each component must contain exactly one symbol. Value-like library folder names
-such as 10uF and 22.1kOhm become the imported symbol's default Value.
+become the imported symbol's default Value; for example, 10uF stays 10uF and
+22.1kOhm becomes 22.1k.
 The human-readable metadata index is kept beside this program.
 
 Footprints in the same component folder are presented as candidates, not
@@ -239,11 +240,13 @@ def set_symbol_value(symbol, value):
 
 
 def component_value(name):
-    return name if re.fullmatch(
+    if not re.fullmatch(
         r'(?:(?:\d+(?:\.\d+)?|\.\d+)\s*(?:[pPnNuUmMkKgGµμ])?'
         r'(?:[FfHhVvAaWw]|(?i:ohms?|hz)|Ω)|'
         r'\d+(?:[RrKkMmGgPpNnUuµμ]\d*|[.,]\d+[pPnNuUmMkKgGµμ]))', name
-    ) else None
+    ):
+        return None
+    return re.sub(r'\s*(?:ohms?|Ω)$', '', name, flags=re.IGNORECASE)
 
 
 def set_footprint(symbol, reference, version):
